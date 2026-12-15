@@ -10,6 +10,11 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <thread>
+#if defined(__APPLE__) || defined(__linux__)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -1594,16 +1599,83 @@ struct llama_model_qwen4exp::ple_row_cache {
         std::array<uint8_t, WAYS> order = { 0, 1, 2, 3 }; // order[0] = MRU, order[3] = LRU
     };
 
-    size_t                row_bytes = 0;
+    size_t                row_bytes   = 0;
+    int                   fd          = -1;
+    size_t                base_offset = 0;
     std::vector<set_meta> sets;
     std::vector<uint8_t>  data;
     std::mutex            mtx;
 
-    explicit ple_row_cache(size_t row_bytes) :
+    explicit ple_row_cache(size_t row_bytes, const std::string & path = "", size_t file_offset = 0) :
         row_bytes(row_bytes),
+        base_offset(file_offset),
         sets(N_SETS),
         data((size_t) N_SETS * WAYS * row_bytes) {
         GGML_ASSERT(row_bytes > 0);
+#if defined(__APPLE__) || defined(__linux__)
+        static const bool pread_enabled = []() {
+            const char * env = std::getenv("LLAMA_QWEN4_PLE_PREAD");
+            return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+        }();
+        if (pread_enabled && !path.empty()) {
+            fd = ::open(path.c_str(), O_RDONLY);
+#if defined(__APPLE__) && defined(F_NOCACHE)
+            if (fd >= 0) {
+                ::fcntl(fd, F_NOCACHE, 1);
+            }
+#endif
+        }
+#else
+        (void) path;
+        (void) file_offset;
+#endif
+    }
+
+    ~ple_row_cache() {
+#if defined(__APPLE__) || defined(__linux__)
+        if (fd >= 0) {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+
+    bool read_row_pread(int32_t row, uint8_t * dst) const {
+#if defined(__APPLE__) || defined(__linux__)
+        if (fd < 0) {
+            return false;
+        }
+        size_t done = 0;
+        const off_t off = (off_t) (base_offset + (size_t) row * row_bytes);
+        while (done < row_bytes) {
+            const ssize_t n = ::pread(fd, dst + done, row_bytes - done, off + (off_t) done);
+            if (n <= 0) {
+                return false;
+            }
+            done += (size_t) n;
+        }
+        return true;
+#else
+        (void) row; (void) dst;
+        return false;
+#endif
+    }
+
+    const uint8_t * insert_row_locked(int32_t row, const uint8_t * src) {
+        const uint32_t si = set_index(row);
+        if (const uint8_t * hit = touch_locked(si, row)) {
+            return hit;
+        }
+        set_meta & s = sets[si];
+        const uint8_t victim = s.order[WAYS - 1];
+        for (uint32_t q = WAYS - 1; q > 0; --q) {
+            s.order[q] = s.order[q - 1];
+        }
+        s.order[0] = victim;
+        s.rows[victim] = row;
+        uint8_t * dst = data.data() + ((size_t) si * WAYS + victim) * row_bytes;
+        std::memcpy(dst, src, row_bytes);
+        return dst;
     }
 
     static uint32_t set_index(int32_t row) {
@@ -1680,6 +1752,7 @@ public:
     std::vector<llama_token> prev;
     std::vector<int32_t>     idx_buf;
     std::vector<int32_t>     miss_rows;
+    std::vector<uint8_t>     miss_buf;
     std::vector<float>       host_emb;
 };
 
@@ -1799,24 +1872,89 @@ void llm_graph_input_qwen4exp_ple::set_input(const llama_ubatch * ubatch) {
         }
 
         if (cache != nullptr) {
-            if (model.can_prefetch.count(ple)) {
+            if (cache->fd >= 0) {
                 miss_rows.clear();
-                std::lock_guard<std::mutex> lock(cache->mtx);
-                for (size_t k = 0; k < n_total; ++k) {
-                    if (cache->lookup_locked(idx[k]) == nullptr) {
-                        miss_rows.push_back(idx[k]);
+                {
+                    std::lock_guard<std::mutex> lock(cache->mtx);
+                    for (size_t k = 0; k < n_total; ++k) {
+                        if (cache->lookup_locked(idx[k]) == nullptr) {
+                            miss_rows.push_back(idx[k]);
+                        }
                     }
                 }
-            }
-            if (!miss_rows.empty()) {
-                llama_prefetch_rows(ple, miss_rows.data(), miss_rows.size());
-                miss_rows.clear();
-            }
+                if (!miss_rows.empty()) {
+                    std::sort(miss_rows.begin(), miss_rows.end());
+                    miss_rows.erase(std::unique(miss_rows.begin(), miss_rows.end()), miss_rows.end());
+                    const size_t n_miss = miss_rows.size();
+                    const size_t rb     = cache->row_bytes;
+                    miss_buf.resize(n_miss * rb);
 
-            std::lock_guard<std::mutex> lock(cache->mtx);
-            for (size_t k = 0; k < n_total; ++k) {
-                const uint8_t * raw = cache->get_or_insert_locked(idx[k], ple_base);
-                dequant_row(raw, host_emb.data() + k * (size_t) head_dim);
+                    if (n_miss >= 64) {
+                        const size_t n_thr = std::min<size_t>(6, (n_miss + 15) / 16);
+                        std::vector<std::thread> workers;
+                        workers.reserve(n_thr);
+                        for (size_t t = 0; t < n_thr; ++t) {
+                            const size_t beg = (n_miss * t) / n_thr;
+                            const size_t end = (n_miss * (t + 1)) / n_thr;
+                            workers.emplace_back([&, beg, end]() {
+                                for (size_t m = beg; m < end; ++m) {
+                                    if (!cache->read_row_pread(miss_rows[m], miss_buf.data() + m * rb)) {
+                                        std::memcpy(miss_buf.data() + m * rb, ple_base + (size_t) miss_rows[m] * rb, rb);
+                                    }
+                                }
+                            });
+                        }
+                        for (auto & w : workers) {
+                            w.join();
+                        }
+                    } else {
+                        for (size_t m = 0; m < n_miss; ++m) {
+                            if (!cache->read_row_pread(miss_rows[m], miss_buf.data() + m * rb)) {
+                                std::memcpy(miss_buf.data() + m * rb, ple_base + (size_t) miss_rows[m] * rb, rb);
+                            }
+                        }
+                    }
+
+                    std::lock_guard<std::mutex> lock(cache->mtx);
+                    for (size_t m = 0; m < n_miss; ++m) {
+                        cache->insert_row_locked(miss_rows[m], miss_buf.data() + m * rb);
+                    }
+                }
+
+                std::vector<uint8_t> tmp_row;
+                std::lock_guard<std::mutex> lock(cache->mtx);
+                for (size_t k = 0; k < n_total; ++k) {
+                    const uint8_t * raw = cache->lookup_locked(idx[k]);
+                    if (raw == nullptr) {
+                        tmp_row.resize(cache->row_bytes);
+                        if (cache->read_row_pread(idx[k], tmp_row.data())) {
+                            raw = cache->insert_row_locked(idx[k], tmp_row.data());
+                        } else {
+                            raw = cache->get_or_insert_locked(idx[k], ple_base);
+                        }
+                    }
+                    dequant_row(raw, host_emb.data() + k * (size_t) head_dim);
+                }
+            } else {
+                if (model.can_prefetch.count(ple)) {
+                    miss_rows.clear();
+                    std::lock_guard<std::mutex> lock(cache->mtx);
+                    for (size_t k = 0; k < n_total; ++k) {
+                        if (cache->lookup_locked(idx[k]) == nullptr) {
+                            miss_rows.push_back(idx[k]);
+                        }
+                    }
+                }
+                if (!miss_rows.empty()) {
+                    llama_prefetch_rows(ple, miss_rows.data(), miss_rows.size());
+                    miss_rows.clear();
+                }
+
+                std::lock_guard<std::mutex> lock(cache->mtx);
+                for (size_t k = 0; k < n_total; ++k) {
+                    const uint8_t * raw = cache->get_or_insert_locked(idx[k], ple_base);
+                    dequant_row(raw, host_emb.data() + k * (size_t) head_dim);
+                }
             }
         } else {
             for (size_t k = 0; k < n_total; ++k) {
@@ -1903,9 +2041,22 @@ ggml_tensor * llama_model_qwen4exp::graph::build_inp_ple(
         if (ple->data != nullptr && model.can_prefetch.count(ple) > 0) {
             std::lock_guard<std::mutex> lock(qwen4_model.ple_cache_mtx);
             if (!qwen4_model.ple_cache) {
-                qwen4_model.ple_cache = std::make_shared<llama_model_qwen4exp::ple_row_cache>(ple->nb[1]);
-                LLAMA_LOG_INFO("%s: enabled 4-way RAM hot-row cache (%zu MiB) with direct GPU PLE upload (type=%s)\n",
-                    __func__, (qwen4_model.ple_cache->data.size()) >> 20, ggml_type_name(ple->type));
+                std::string ple_path;
+                size_t ple_off = 0;
+                const uintptr_t paddr = (uintptr_t) ple->data;
+                for (const auto & m : model.get_mappings()) {
+                    const uintptr_t base = (uintptr_t) m.addr;
+                    if (paddr >= base && paddr < base + m.size) {
+                        ple_path = m.path;
+                        ple_off  = (size_t) (paddr - base);
+                        break;
+                    }
+                }
+                qwen4_model.ple_cache = std::make_shared<llama_model_qwen4exp::ple_row_cache>(ple->nb[1], ple_path, ple_off);
+                LLAMA_LOG_INFO("%s: enabled 4-way RAM hot-row cache (%zu MiB, pread=%s) with direct GPU PLE upload (type=%s)\n",
+                    __func__, (qwen4_model.ple_cache->data.size()) >> 20,
+                    qwen4_model.ple_cache->fd >= 0 ? "F_NOCACHE-6t" : "mmap",
+                    ggml_type_name(ple->type));
             }
             cache = qwen4_model.ple_cache;
         }
