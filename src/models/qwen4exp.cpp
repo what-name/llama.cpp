@@ -1615,7 +1615,7 @@ struct llama_model_qwen4exp::ple_row_cache {
 #if defined(__APPLE__) || defined(__linux__)
         static const bool pread_enabled = []() {
             const char * env = std::getenv("LLAMA_QWEN4_PLE_PREAD");
-            return env == nullptr || *env == '\0' || std::atoi(env) != 0;
+            return env != nullptr && *env != '\0' && std::atoi(env) != 0;
         }();
         if (pread_enabled && !path.empty()) {
             fd = ::open(path.c_str(), O_RDONLY);
