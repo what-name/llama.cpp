@@ -712,17 +712,6 @@ struct llama_mmap::impl {
         int fd = file->file_id();
         int flags = MAP_SHARED;
         if (numa) { prefetch = 0; }
-#if defined(__APPLE__) && defined(F_NOCACHE)
-        if (!lazy_ranges.empty()) {
-            const char * env = std::getenv("LLAMA_LAZY_NOCACHE");
-            if (env == nullptr || *env == '\0' || std::atoi(env) != 0) {
-                if (fcntl(fd, F_NOCACHE, 1) == 0) {
-                    LLAMA_LOG_INFO("%s: enabled F_NOCACHE on lazy-mapped file (%zu MiB) to prevent page-cache swap pressure\n",
-                            __func__, file->size() >> 20);
-                }
-            }
-        }
-#endif
 #ifdef __linux__
         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
