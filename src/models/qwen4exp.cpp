@@ -862,17 +862,7 @@ public:
         if (!cparams.flash_attn || !cparams.fused_kv_rows || !cparams.fused_top_k_mask) {
             return 0;
         }
-        if (ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64) {
-            return 1;
-        }
-        // On Metal, non-vec kv_rows gathers (ubatch / n_group) * (n_group * n_sel) = ubatch * n_sel rows
-        // into F16 scratch (~1.18M rows / ~800 MiB at ub=512), which is slower and larger than dense KV
-        // at <=128K context. Use dense mask for prefill unless explicitly enabled.
-        static const bool kv_rows_prefill = []() {
-            const char * env = std::getenv("QWEN4_KV_ROWS_PREFILL");
-            return env != nullptr && *env != '\0' && std::atoi(env) != 0;
-        }();
-        return kv_rows_prefill ? 8 : 0;
+        return ubatch.n_tokens <= 8*ubatch.n_seqs_unq && ubatch.n_tokens <= 64 ? 1 : 8;
     }
 
     ggml_tensor * k_idxs        = nullptr; // I64 [n_tokens]
