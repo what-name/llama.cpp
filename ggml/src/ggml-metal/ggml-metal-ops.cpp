@@ -2135,8 +2135,14 @@ int ggml_metal_op_gated_delta_net(ggml_metal_op_t ctx, int idx) {
     const auto bid_s = ggml_metal_get_buffer_id(op->src[5]);
     const auto * props = ggml_metal_device_get_props(ctx->dev);
 
+    static const int gdn_lanes8_env = []() {
+        const char * env = std::getenv("GGML_METAL_GDN_LANES8");
+        return (env && *env) ? std::atoi(env) : -1;
+    }();
+    const bool gdn_lanes8_ok = gdn_lanes8_env >= 0 ? (gdn_lanes8_env != 0) : (props->gpu_family == 10);
+
     // With one sequence, each float4 address is aligned if its buffer offset and row strides are aligned.
-    bool lanes_8 = props->gpu_family == 10 &&
+    bool lanes_8 = gdn_lanes8_ok &&
         ne00 == 128 && ne10 == 128 && ne20 == 128 && ne22 >= 128 && ne23 == 1 &&
         op->src[3]->ne[0] == 1 && ggml_get_op_params_i32(op, 0) == 1 && !pk &&
         (bid_q.offs | bid_k.offs | bid_s.offs | bid_out.offs | nb01 | nb02 | nb11 | nb12) % 16 == 0;
